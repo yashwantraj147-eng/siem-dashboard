@@ -40,6 +40,9 @@
 </head>
 <body class="min-h-screen flex flex-col pt-5 pb-10 px-5">
 
+<!-- Toast Notification Container -->
+<div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col gap-2 max-w-sm"></div>
+
 <!-- Header -->
 <header class="flex flex-wrap justify-between items-center mb-6 glass-panel p-4 rounded-xl shadow-lg gap-4">
     <div class="flex items-center gap-3">
@@ -53,7 +56,7 @@
     </div>
     <div class="flex flex-wrap gap-4 items-center">
         <span id="system-status" class="inline-flex items-center gap-1.5 text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-1 rounded-full">
-            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Engine Active
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Live Stream Connected
         </span>
         <div class="text-xs text-gray-400 font-mono" id="last-updated">Last updated: Just now</div>
         <button onclick="refreshData()" class="bg-accent hover:bg-blue-600 px-4 py-2 rounded shadow transition-all text-sm font-semibold flex items-center gap-2">
@@ -122,7 +125,7 @@
                 <i class="fas fa-stream text-accent"></i> Unified Event Feed
             </h2>
             
-            <div class="flex gap-2 text-xs max-w-md w-full">
+            <div class="flex flex-wrap gap-2 text-xs max-w-lg w-full justify-end">
                 <select id="filter-severity" class="bg-darker border border-gray-700 rounded p-1.5 focus:outline-none text-gray-200">
                     <option value="">All Severities</option>
                     <option value="high">High / Critical</option>
@@ -130,7 +133,10 @@
                     <option value="info">Info</option>
                 </select>
                 <input type="text" id="filter-keyword" placeholder="Search message, raw payload, host..." class="bg-darker border border-gray-700 rounded p-1.5 focus:outline-none flex-grow text-gray-200" />
-                <button onclick="fetchEvents()" class="bg-gray-700 hover:bg-gray-600 px-3 rounded text-white"><i class="fas fa-search"></i></button>
+                <button onclick="fetchEvents()" class="bg-gray-700 hover:bg-gray-600 px-3 rounded text-white" title="Search"><i class="fas fa-search"></i></button>
+                <a href="/api/events/export" download="siem_events.csv" class="bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 px-2.5 py-1.5 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap" title="Export events to CSV">
+                    <i class="fas fa-file-csv text-accent"></i> CSV
+                </a>
             </div>
         </div>
         <div class="overflow-y-auto flex-grow scrollbar-hide pr-2" id="event-feed">
@@ -140,10 +146,17 @@
 
     <!-- Alert Triage Panel -->
     <div class="glass-panel p-5 rounded-xl col-span-1 shadow-lg flex flex-col h-full">
-        <h2 class="text-lg font-semibold mb-4 border-b border-gray-700 pb-2 text-danger flex items-center justify-between">
-            <span class="flex items-center gap-2"><i class="fas fa-shield-virus"></i> Active Alerts</span>
-            <span id="alert-count" class="bg-danger text-white text-xs py-0.5 px-2 rounded-full hidden">0</span>
-        </h2>
+        <div class="flex justify-between items-center mb-4 border-b border-gray-700 pb-2">
+            <h2 class="text-lg font-semibold text-danger flex items-center gap-2">
+                <i class="fas fa-shield-virus"></i> Active Alerts
+            </h2>
+            <div class="flex items-center gap-2">
+                <a href="/api/alerts/export" download="siem_alerts.csv" class="text-xs bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 px-2 py-1 rounded flex items-center gap-1 transition-colors" title="Export alerts to CSV">
+                    <i class="fas fa-download text-accent"></i> CSV
+                </a>
+                <span id="alert-count" class="bg-danger text-white text-xs py-0.5 px-2 rounded-full hidden">0</span>
+            </div>
+        </div>
         <div class="overflow-y-auto flex-grow scrollbar-hide space-y-3" id="alert-feed">
             <div class="text-center text-gray-500 py-10 text-xs">No active alerts triggered. System normal.</div>
         </div>
@@ -170,8 +183,65 @@
 
     async function init() {
         await refreshData();
-        // Safe periodic refresh
-        setInterval(refreshData, 10000);
+        setupSSE();
+        // Safe periodic refresh fallback
+        setInterval(refreshData, 15000);
+    }
+
+    function setupSSE() {
+        if (!window.EventSource) return;
+        const sse = new EventSource('/api/stream');
+        const statusBadge = document.getElementById('system-status');
+
+        sse.onopen = () => {
+            if (statusBadge) {
+                statusBadge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Live Stream Connected';
+                statusBadge.className = 'inline-flex items-center gap-1.5 text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-1 rounded-full';
+            }
+        };
+
+        sse.onmessage = (event) => {
+            try {
+                const msg = JSON.parse(event.data);
+                if (msg.type === 'alert_generated') {
+                    fetchAlerts();
+                    showToastAlert(msg.payload);
+                } else if (msg.type === 'event_ingested' || msg.type === 'batch_ingested' || msg.type === 'file_ingested') {
+                    fetchEvents();
+                    updateCharts();
+                }
+            } catch (e) {
+                // Heartbeat / ping
+            }
+        };
+
+        sse.onerror = () => {
+            if (statusBadge) {
+                statusBadge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Engine Active (Polling)';
+                statusBadge.className = 'inline-flex items-center gap-1.5 text-xs bg-amber-500/10 text-amber-400 border border-amber-500/20 px-2.5 py-1 rounded-full';
+            }
+        };
+    }
+
+    function showToastAlert(alertData) {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+
+        const toast = document.createElement('div');
+        toast.className = 'glass-panel p-3 rounded-lg border-l-4 border-danger shadow-xl text-xs flex flex-col gap-1 bg-darker/95 transition-all transform duration-300';
+        toast.innerHTML = `
+            <div class="flex justify-between items-center">
+                <span class="font-bold text-danger flex items-center gap-1"><i class="fas fa-bell"></i> SIEM Alert</span>
+                <span class="text-[10px] text-gray-400 font-mono">${new Date().toLocaleTimeString()}</span>
+            </div>
+            <div class="text-white font-semibold">${escapeHTML(alertData.rule_name)}</div>
+            <div class="text-gray-300 text-[11px]">${escapeHTML(alertData.description)}</div>
+        `;
+        container.appendChild(toast);
+        setTimeout(() => {
+            toast.style.opacity = '0';
+            setTimeout(() => toast.remove(), 300);
+        }, 5000);
     }
 
     async function refreshData() {
@@ -199,6 +269,20 @@
         if (sev === 'critical' || sev === 'high') return 'severity-critical';
         if (sev === 'medium') return 'severity-medium';
         return 'severity-info';
+    }
+
+    function getStatusBadge(status) {
+        status = (status || 'new').toLowerCase();
+        if (status === 'resolved') {
+            return '<span class="text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800/60 px-1.5 py-0.5 rounded font-semibold"><i class="fas fa-check-circle mr-1"></i>Resolved</span>';
+        }
+        if (status === 'false_positive') {
+            return '<span class="text-[10px] bg-gray-800 text-gray-400 border border-gray-700 px-1.5 py-0.5 rounded font-semibold"><i class="fas fa-ban mr-1"></i>False Positive</span>';
+        }
+        if (status === 'in_progress') {
+            return '<span class="text-[10px] bg-amber-950 text-amber-400 border border-amber-800/60 px-1.5 py-0.5 rounded font-semibold"><i class="fas fa-search mr-1"></i>Investigating</span>';
+        }
+        return '<span class="text-[10px] bg-red-950 text-red-400 border border-red-800/60 px-1.5 py-0.5 rounded font-semibold"><i class="fas fa-bell mr-1 animate-pulse"></i>New</span>';
     }
 
     async function fetchEvents() {
@@ -260,15 +344,12 @@
             }
 
             feed.innerHTML = alerts.map(a => `
-                <div class="bg-darker p-3 rounded border border-gray-800 ${a.acknowledged ? 'opacity-50' : getSeverityClass(a.severity)} text-sm relative">
-                    <div class="flex justify-between items-start mb-2">
+                <div class="bg-darker p-3 rounded border border-gray-800 ${a.acknowledged ? 'opacity-60' : getSeverityClass(a.severity)} text-sm relative">
+                    <div class="flex justify-between items-start mb-1.5">
                         <h3 class="font-bold text-gray-100 flex items-center gap-1.5">
                             <i class="fas fa-exclamation-circle text-danger text-xs"></i> ${escapeHTML(a.rule_name)}
                         </h3>
-                        ${a.acknowledged === 0 ? 
-                            `<button onclick="ackAlert(${a.id})" class="text-xs bg-gray-700 hover:bg-success text-white px-2 py-1 rounded transition-colors shadow" title="Acknowledge Alert"><i class="fas fa-check"></i></button>`
-                            : `<span class="text-xs text-success font-semibold flex items-center gap-1"><i class="fas fa-check-double"></i> Ack</span>`
-                        }
+                        <div>${getStatusBadge(a.status)}</div>
                     </div>
                     <p class="text-gray-300 text-xs mb-2 leading-relaxed">${escapeHTML(a.description)}</p>
                     ${a.mitre_technique ? `
@@ -278,9 +359,28 @@
                             </span>
                         </div>
                     ` : ''}
-                    <div class="flex justify-between items-center text-xs text-gray-500 font-mono">
+                    <div class="flex justify-between items-center text-xs text-gray-500 font-mono mb-2">
                         <span>${new Date(a.timestamp).toLocaleString()}</span>
                         <span class="bg-gray-800 px-2 py-0.5 rounded text-gray-400 border border-gray-700"><i class="fas fa-layer-group mr-1"></i>${a.events_correlated} matched</span>
+                    </div>
+                    <!-- Triage Action Toolbar -->
+                    <div class="flex items-center gap-1.5 pt-2 border-t border-gray-800/80">
+                        <span class="text-[10px] text-gray-500 uppercase tracking-wider mr-auto">Triage:</span>
+                        ${a.status !== 'resolved' ? `
+                            <button onclick="triageAlert(${a.id}, 'resolved')" class="text-[10px] bg-emerald-900/40 hover:bg-emerald-600 text-emerald-300 hover:text-white px-2 py-0.5 rounded border border-emerald-800/60 transition-colors shadow-sm">
+                                <i class="fas fa-check mr-0.5"></i> Resolve
+                            </button>
+                        ` : ''}
+                        ${a.status !== 'in_progress' && a.status !== 'resolved' ? `
+                            <button onclick="triageAlert(${a.id}, 'in_progress')" class="text-[10px] bg-blue-900/40 hover:bg-blue-600 text-blue-300 hover:text-white px-2 py-0.5 rounded border border-blue-800/60 transition-colors shadow-sm">
+                                Investigate
+                            </button>
+                        ` : ''}
+                        ${a.status !== 'false_positive' ? `
+                            <button onclick="triageAlert(${a.id}, 'false_positive')" class="text-[10px] bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white px-1.5 py-0.5 rounded border border-gray-700 transition-colors shadow-sm">
+                                FP
+                            </button>
+                        ` : ''}
                     </div>
                 </div>
             `).join('');
@@ -289,12 +389,21 @@
         }
     }
 
-    async function ackAlert(id) {
+    async function triageAlert(id, status) {
         try {
-            await fetch(`/api/alerts/${id}/acknowledge`, { method: 'PUT' });
-            fetchAlerts();
+            const res = await fetch(`/api/alerts/${id}/triage`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    status: status,
+                    resolution_notes: `Triaged to ${status} via SOC console.`
+                })
+            });
+            if (res.ok) {
+                fetchAlerts();
+            }
         } catch (err) {
-            console.error("Failed to acknowledge alert:", err);
+            console.error("Failed to triage alert:", err);
         }
     }
 
@@ -460,7 +569,7 @@
         }
     });
 
-    Object.assign(window, { refreshData, fetchEvents, ackAlert });
+    Object.assign(window, { refreshData, fetchEvents, triageAlert });
     init();
 </script>
 </body>
